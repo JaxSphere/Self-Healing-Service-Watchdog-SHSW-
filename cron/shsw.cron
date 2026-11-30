@@ -1,0 +1,9 @@
+# Alternative to shsw.timer: add this line with `crontab -e` (as your user,
+# not root). Use EITHER the timer OR cron, not both - shsw's lock would make
+# the second one exit 75 anyway, but it is pointless noise.
+#
+# cron has no session environment, so XDG_RUNTIME_DIR must be set for
+# `systemctl --user` to reach your user manager. 1000 is your UID (`id -u`).
+# Output is discarded because shsw already logs to ~/.local/state/shsw/shsw.log
+# and syslog.
+* * * * * XDG_RUNTIME_DIR=/run/user/1000 $HOME/.local/bin/shsw --quiet check >/dev/null 2>&1

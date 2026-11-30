@@ -1,0 +1,18 @@
+# shsw.service - one SHSW check pass, triggered by shsw.timer.
+# Installed to ~/.config/systemd/user/ by install.sh.
+#   systemctl --user enable --now shsw.timer
+[Unit]
+Description=Self-Healing Service Watchdog (one check pass)
+Documentation=man:shsw(1)
+After=default.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/shsw --quiet check
+# 1 = some service is unhealthy/FAILED (already logged and alerted);
+# 75 = another shsw (e.g. `shsw run`) holds the lock. Neither means this
+# unit itself is broken, so don't mark it failed.
+SuccessExitStatus=1 75
+# Be gentle: the watchdog must never become the problem.
+Nice=5
+IOSchedulingClass=idle

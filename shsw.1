@@ -1,0 +1,158 @@
+.TH SHSW 1 "November 2026" "shsw 1.0.0" "User Commands"
+.SH NAME
+shsw \- Self-Healing Service Watchdog for systemd \-\-user services
+.SH SYNOPSIS
+.B shsw
+[\fB\-c\fR \fIPATH\fR] [\fB\-q\fR]
+.I command
+[\fIargs\fR]
+.br
+.B shsw
+\fB\-\-help\fR | \fB\-\-version\fR
+.SH DESCRIPTION
+.B shsw
+watches the systemd user services listed in its configuration file.
+A service is healthy when
+.B systemctl \-\-user is\-active
+reports
+.I active
+and its optional TCP port (checked with
+.BR ss (8))
+and HTTP URL (checked with
+.BR curl (1))
+health checks pass.
+When a service is unhealthy,
+.B shsw
+saves the last journal lines of the unit to its log, restarts the unit with
+.BR "systemctl \-\-user restart" ,
+and verifies the restart.
+Failed restarts are retried with exponential backoff
+(\fIbackoff\fR, 2\(mu\fIbackoff\fR, 4\(mu\fIbackoff\fR ...).
+After \fImax_restarts\fR attempts the service is marked
+.B FAILED ,
+an alert is raised, and it is left alone until
+.B shsw reset
+is run.
+No root privileges are needed.
+.SH COMMANDS
+.TP
+.B check
+Run one check pass over all services, then exit.
+.TP
+.BR run " [\fB\-i\fR \fISECONDS\fR]"
+Run a check pass every \fISECONDS\fR (default: \fBinterval\fR from [global], 30) until
+SIGINT or SIGTERM.
+.TP
+.B status
+Print a table of services with their active state, health, restart count, state
+(OK, BACKOFF, FAILED) and last event.
+.TP
+.BI reset " service" | all
+Set the restart count to 0 and clear BACKOFF/FAILED for one service or for all.
+.TP
+.B validate
+Validate the configuration file and exit.
+.SH OPTIONS
+.TP
+.BR \-c ", " \-\-config " \fIPATH\fR"
+Use \fIPATH\fR as configuration file. Default: \fB$SHSW_CONFIG\fR, then
+\fI~/.config/shsw/shsw.conf\fR, then \fIshsw.conf\fR next to the script.
+.TP
+.BR \-i ", " \-\-interval " \fISECONDS\fR"
+Interval for \fBrun\fR.
+.TP
+.BR \-q ", " \-\-quiet
+Do not echo informational messages to the console (alerts are still shown).
+.TP
+.BR \-h ", " \-\-help
+Show usage and exit.
+.TP
+.BR \-V ", " \-\-version
+Show the version and exit.
+.SH CONFIGURATION
+INI format. Lines starting with \fB#\fR or \fB;\fR are comments.
+.PP
+.B [global]
+keys: \fBinterval\fR (30), \fBsettle\fR (3, seconds to wait after a restart
+before re-checking), \fBstable_window\fR (600, seconds of health after which
+the restart count resets), \fBmax_backoff\fR (600), \fBjournal_lines\fR (20).
+.PP
+Every other section is a service. Keys: \fBunit\fR (required),
+\fBtcp_port\fR, \fBhttp_url\fR, \fBhttp_timeout\fR (5), \fBmax_restarts\fR (3),
+\fBbackoff\fR (5).
+.PP
+.nf
+[web]
+unit = demo-web.service
+tcp_port = 8080
+http_url = http://127.0.0.1:8080/health
+max_restarts = 3
+backoff = 5
+.fi
+.PP
+The file is validated on every start; all errors are reported with file and
+line number, including units that systemd does not know.
+.SH FILES
+.TP
+.I ~/.config/shsw/shsw.conf
+Configuration.
+.TP
+.I ~/.local/state/shsw/shsw.log
+Log file, including journal excerpts of failed units. Messages are also sent
+to syslog with tag \fBshsw\fR.
+.TP
+.I ~/.local/state/shsw/services/*.state
+Restart counters and states.
+.TP
+.I ~/.local/state/shsw/shsw.lock
+Lock held by a running \fBcheck\fR or \fBrun\fR (see \fBflock\fR(1)).
+.TP
+.I ~/.config/systemd/user/shsw.timer
+Runs \fBshsw \-\-quiet check\fR every minute when enabled.
+.SH ENVIRONMENT
+\fBSHSW_CONFIG\fR, \fBSHSW_STATE_DIR\fR, \fBSHSW_LIB\fR,
+\fBSHSW_NO_NOTIFY\fR=1 (no desktop notifications),
+\fBSHSW_NO_SYSLOG\fR=1 (no syslog).
+.SH EXIT STATUS
+.TP
+.B 0
+Success; every service healthy.
+.TP
+.B 1
+At least one service is unhealthy, in backoff, or FAILED.
+.TP
+.B 64
+Usage error.
+.TP
+.B 65
+Invalid configuration.
+.TP
+.B 66
+Configuration file missing or unreadable.
+.TP
+.B 69
+Missing dependency or no systemd user manager.
+.TP
+.B 75
+Another instance holds the lock.
+.TP
+.BR 130 ", " 143
+Interrupted by SIGINT or SIGTERM.
+.SH EXAMPLES
+.nf
+shsw validate
+shsw check
+shsw \-\-config ./shsw.conf run \-\-interval 10
+shsw status
+shsw reset web
+systemctl \-\-user enable \-\-now shsw.timer
+.fi
+.SH SEE ALSO
+.BR systemctl (1),
+.BR journalctl (1),
+.BR systemd.timer (5),
+.BR flock (1),
+.BR logger (1),
+.BR notify-send (1)
+.SH AUTHOR
+Your Name <you@example.com>. Licensed under the MIT License.

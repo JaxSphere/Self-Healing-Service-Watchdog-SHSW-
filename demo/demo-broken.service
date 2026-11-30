@@ -1,0 +1,10 @@
+# demo-broken.service - SHSW demo: a service that can NEVER start.
+# It exits 1 straight away, the way a real daemon does when its config file
+# is missing. Used to show SHSW's give-up-and-alert path.
+[Unit]
+Description=SHSW demo service that always fails
+
+[Service]
+Type=simple
+ExecStart=/bin/sh -c 'echo "demo-broken: starting" ; echo "demo-broken: FATAL: cannot open /nonexistent/app.conf: No such file or directory" >&2 ; exit 1'
+Restart=no

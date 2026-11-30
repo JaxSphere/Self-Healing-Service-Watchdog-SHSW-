@@ -1,0 +1,326 @@
+#!/usr/bin/env bash
+# =============================================================================
+# shsw - Self-Healing Service Watchdog
+#
+# Watches systemd --user services listed in shsw.conf, restarts the ones that
+# crash or fail their health check (with exponential backoff), records why
+# they died, and gives up with an alert after too many failed restarts.
+# Runs entirely as an unprivileged user - no root needed.
+#
+# Usage: shsw [--config PATH] [--quiet] <check|run|status|reset|validate> [args]
+# See `shsw --help` or `man shsw`.
+#
+# License: MIT (see README.md)
+# =============================================================================
+set -euo pipefail
+
+readonly SHSW_VERSION="1.0.0"
+
+# --- Exit codes (sysexits.h style, so scripts and systemd can tell them apart)
+readonly EX_OK=0          # success / everything healthy
+readonly EX_UNHEALTHY=1   # at least one service is down, in backoff or FAILED
+readonly EX_USAGE=64      # bad command line
+readonly EX_UNAVAILABLE=69 # a required dependency is missing
+readonly EX_TEMPFAIL=75   # another shsw instance holds the lock
+# 65 (EX_DATAERR, invalid config) and 66 (EX_NOINPUT, config missing) are
+# returned by config_load in lib/config.sh and passed straight through.
+
+# --- Locate our library directory -------------------------------------------
+# Works both from a source checkout (./shsw + ./lib) and after install.sh
+# (~/.local/bin/shsw + ~/.local/share/shsw/lib). SHSW_LIB overrides both.
+SHSW_SELF=$(readlink -f -- "${BASH_SOURCE[0]}")
+SHSW_HOME=${SHSW_SELF%/*}
+if [[ -n ${SHSW_LIB:-} ]]; then
+    :
+elif [[ -f $SHSW_HOME/lib/config.sh ]]; then
+    SHSW_LIB=$SHSW_HOME/lib
+else
+    SHSW_LIB=${XDG_DATA_HOME:-$HOME/.local/share}/shsw/lib
+fi
+for _mod in log config health recover; do
+    if [[ ! -r $SHSW_LIB/$_mod.sh ]]; then
+        printf 'shsw: cannot find module %s/%s.sh (set SHSW_LIB?)\n' "$SHSW_LIB" "$_mod" >&2
+        exit "$EX_UNAVAILABLE"
+    fi
+done
+unset _mod
+# shellcheck source=lib/log.sh
+source "$SHSW_LIB/log.sh"       # logging, syslog, journal capture, alerts
+# shellcheck source=lib/config.sh
+source "$SHSW_LIB/config.sh"    # shsw.conf parsing and validation
+# shellcheck source=lib/health.sh
+source "$SHSW_LIB/health.sh"    # is-active + TCP/HTTP health checks
+# shellcheck source=lib/recover.sh
+source "$SHSW_LIB/recover.sh"   # state files, restarts, backoff, give-up
+
+# --- Runtime paths -------------------------------------------------------------
+SHSW_STATE_DIR=${SHSW_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/shsw}
+SHSW_LOCK_FILE="$SHSW_STATE_DIR/shsw.lock"     # one running instance at a time
+SHSW_STATE_LOCK="$SHSW_STATE_DIR/state.lock"   # guards state-file updates
+SHSW_TMPFILES=()                               # removed by cleanup()
+SHSW_SLEEP_PID=""                              # sleep child in `run` mode
+
+# =============================================================================
+# Traps and cleanup
+# =============================================================================
+
+# cleanup - runs on every exit: remove temp files, stop a pending sleep,
+# release locks (closing the fds releases flock locks).
+cleanup() {
+    local rc=$?
+    if [[ -n $SHSW_SLEEP_PID ]]; then kill "$SHSW_SLEEP_PID" 2>/dev/null || true; fi
+    if ((${#SHSW_TMPFILES[@]} > 0)); then rm -f -- "${SHSW_TMPFILES[@]}" 2>/dev/null || true; fi
+    exec 8>&- 9>&- 2>/dev/null || true
+    exit "$rc"
+}
+
+# on_signal NAME CODE - log the shutdown and exit with 128+signal.
+on_signal() {
+    trap - INT TERM
+    log_info "received SIG$1, shutting down"
+    exit "$2"
+}
+
+trap cleanup EXIT
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
+
+# =============================================================================
+# Helpers
+# =============================================================================
+
+die() { # die CODE MESSAGE
+    local code=$1
+    shift
+    printf 'shsw: %s\n' "$*" >&2
+    exit "$code"
+}
+
+usage() {
+    cat <<EOF
+shsw $SHSW_VERSION - Self-Healing Service Watchdog for systemd --user services
+
+Usage:
+  shsw [options] <command> [command options]
+
+Commands:
+  check              Run one check pass: detect, restart, log, alert.
+  run [-i SECONDS]   Loop forever, running a check pass every SECONDS
+                     (default: [global] interval from the config, 30).
+  status             Show a table of services, health and restart counts.
+  reset <svc|all>    Clear restart count / FAILED state for a service.
+  validate           Validate the config file and exit.
+
+Options:
+  -c, --config PATH  Config file (default: \$SHSW_CONFIG, then
+                     ~/.config/shsw/shsw.conf, then shsw.conf next to shsw).
+  -q, --quiet        Only print alerts and errors to the console.
+  -h, --help         Show this help and exit.
+  -V, --version      Show the version and exit.
+
+Files:
+  ~/.local/state/shsw/shsw.log        log (also sent to syslog, tag "shsw")
+  ~/.local/state/shsw/services/*.state restart counters
+
+Exit codes:
+  0 all healthy   1 a service is unhealthy/FAILED   64 usage error
+  65 invalid config   66 config missing   69 missing dependency
+  75 another instance is running   130/143 interrupted
+
+Examples:
+  shsw check
+  shsw --config ./shsw.conf run --interval 10
+  shsw status
+  shsw reset demo-web
+EOF
+}
+
+# require_deps - make sure every external command we need exists. ss and curl
+# are only required if some service actually uses a TCP / HTTP health check.
+require_deps() {
+    local missing=() cmd svc need_ss=0 need_curl=0
+    for svc in "${SERVICES[@]}"; do
+        [[ -n ${CFG[$svc.tcp_port]:-} ]] && need_ss=1
+        [[ -n ${CFG[$svc.http_url]:-} ]] && need_curl=1
+    done
+    for cmd in systemctl journalctl flock logger; do
+        command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+    done
+    ((need_ss)) && { command -v ss >/dev/null 2>&1 || missing+=("ss (iproute2)"); }
+    ((need_curl)) && { command -v curl >/dev/null 2>&1 || missing+=("curl"); }
+    if ((${#missing[@]} > 0)); then
+        die "$EX_UNAVAILABLE" "missing required command(s): ${missing[*]}"
+    fi
+}
+
+# require_user_systemd - systemctl --user needs a running user manager.
+require_user_systemd() {
+    if ! systemctl --user show-environment >/dev/null 2>&1; then
+        die "$EX_UNAVAILABLE" "cannot talk to the systemd user manager (is XDG_RUNTIME_DIR set? try 'loginctl enable-linger $USER')"
+    fi
+}
+
+# load_config - find, parse and validate the config, then check dependencies.
+load_config() {
+    local rc=0
+    CFG_PATH=$(config_find "$OPT_CONFIG")
+    command -v systemctl >/dev/null 2>&1 || die "$EX_UNAVAILABLE" "missing required command: systemctl"
+    require_user_systemd
+    config_load "$CFG_PATH" || rc=$?
+    ((rc == 0)) || exit "$rc"
+    require_deps
+}
+
+# acquire_instance_lock - non-blocking: if another `check`/`run` is active we
+# exit 75 immediately instead of piling up (important for timers and cron).
+acquire_instance_lock() {
+    exec 8>"$SHSW_LOCK_FILE"
+    if ! flock -n 8; then
+        die "$EX_TEMPFAIL" "another shsw instance is already running (lock: $SHSW_LOCK_FILE)"
+    fi
+}
+
+# with_state_lock CMD... - run CMD while holding the state lock. `run` only
+# holds it during a pass (not while sleeping), so `shsw reset` can get in.
+with_state_lock() {
+    local rc=0
+    exec 9>"$SHSW_STATE_LOCK"
+    flock -w 60 9 || die "$EX_TEMPFAIL" "timed out waiting for state lock $SHSW_STATE_LOCK"
+    "$@" || rc=$?
+    flock -u 9
+    return "$rc"
+}
+
+# =============================================================================
+# Commands
+# =============================================================================
+
+# check_pass - examine every service once. Returns 1 if any is unhealthy.
+check_pass() {
+    local svc rc=0 ok=0 bad=0
+    for svc in "${SERVICES[@]}"; do
+        if recover_service "$svc"; then ok=$((ok + 1)); else bad=$((bad + 1)); rc=1; fi
+    done
+    log_info "pass complete: $ok healthy, $bad unhealthy (of ${#SERVICES[@]})"
+    return "$rc"
+}
+
+cmd_check() {
+    acquire_instance_lock
+    log_info "shsw $SHSW_VERSION check (config: $CFG_PATH)"
+    with_state_lock check_pass && return "$EX_OK"
+    return "$EX_UNHEALTHY"
+}
+
+cmd_run() {
+    local interval=${OPT_INTERVAL:-${CFG[global.interval]}}
+    acquire_instance_lock
+    log_info "shsw $SHSW_VERSION watching ${#SERVICES[@]} service(s) every ${interval}s (config: $CFG_PATH, pid $$)"
+    while :; do
+        with_state_lock check_pass || true
+        # Sleep in the background and `wait` so SIGTERM/SIGINT are handled
+        # immediately instead of after the sleep finishes.
+        sleep "$interval" &
+        SHSW_SLEEP_PID=$!
+        wait "$SHSW_SLEEP_PID" || true
+        SHSW_SLEEP_PID=""
+    done
+}
+
+cmd_status() {
+    local svc unit active health rc=0 last when fmt
+    fmt='%-14s %-22s %-9s %-7s %-9s %-8s %s\n'
+    # shellcheck disable=SC2059  # fmt is our own constant format string
+    printf "$fmt" SERVICE UNIT ACTIVE HEALTH RESTARTS STATE "LAST EVENT / REASON"
+    for svc in "${SERVICES[@]}"; do
+        unit=${CFG[$svc.unit]}
+        state_load "$svc"
+        active=$(unit_active_state "$unit")
+        if health_check "$svc"; then health=ok; else health=FAIL; rc=1; fi
+        [[ $ST_STATUS == FAILED ]] && rc=1
+        when="-"
+        if ((ST_LAST_EVENT > 0)); then printf -v when '%(%Y-%m-%d %H:%M:%S)T' "$ST_LAST_EVENT"; fi
+        last=$when
+        [[ -n $ST_LAST_REASON && ( $health == FAIL || $ST_STATUS != OK ) ]] && last="$when  ${ST_LAST_REASON:0:70}"
+        [[ $health == FAIL && $ST_STATUS == OK ]] && last="$when  now: ${HEALTH_REASON:0:70}"
+        # shellcheck disable=SC2059
+        printf "$fmt" "$svc" "$unit" "${active:-?}" "$health" \
+            "$ST_RESTARTS/${CFG[$svc.max_restarts]}" "$ST_STATUS" "$last"
+    done
+    return "$rc"
+}
+
+do_reset() {
+    local target=$1 svc
+    if [[ $target == all ]]; then
+        for svc in "${SERVICES[@]}"; do state_reset "$svc"; log_info "$svc: state reset by user"; done
+    else
+        state_reset "$target"
+        log_info "$target: state reset by user (restart count 0, status OK)"
+    fi
+}
+
+cmd_reset() {
+    local target=${1:-}
+    [[ -n $target ]] || die "$EX_USAGE" "reset needs a service name or 'all' (see 'shsw status')"
+    if [[ $target != all ]] && ! config_has_service "$target"; then
+        die "$EX_USAGE" "unknown service '$target'; configured: ${SERVICES[*]}"
+    fi
+    with_state_lock do_reset "$target"
+}
+
+cmd_validate() {
+    printf 'shsw: %s is valid (%d service(s): %s)\n' "$CFG_PATH" "${#SERVICES[@]}" "${SERVICES[*]}"
+}
+
+# =============================================================================
+# Argument parsing - global options may appear before or after the command.
+# =============================================================================
+OPT_CONFIG="" OPT_INTERVAL="" COMMAND="" ARGS=()
+
+while (($# > 0)); do
+    case $1 in
+        -h|--help)    usage; exit "$EX_OK" ;;
+        -V|--version) printf 'shsw %s\n' "$SHSW_VERSION"; exit "$EX_OK" ;;
+        -q|--quiet)   SHSW_QUIET=1 ;;
+        -c|--config)
+            (($# >= 2)) || die "$EX_USAGE" "$1 needs a path"
+            OPT_CONFIG=$2; shift ;;
+        --config=*)   OPT_CONFIG=${1#*=} ;;
+        -i|--interval)
+            (($# >= 2)) || die "$EX_USAGE" "$1 needs a number of seconds"
+            OPT_INTERVAL=$2; shift ;;
+        --interval=*) OPT_INTERVAL=${1#*=} ;;
+        --) shift; ARGS+=("$@"); break ;;
+        -*) die "$EX_USAGE" "unknown option '$1' (try --help)" ;;
+        *)
+            if [[ -z $COMMAND ]]; then COMMAND=$1; else ARGS+=("$1"); fi ;;
+    esac
+    shift
+done
+
+[[ -n $COMMAND ]] || { usage >&2; exit "$EX_USAGE"; }
+if [[ -n $OPT_INTERVAL ]] && ! [[ $OPT_INTERVAL =~ ^[1-9][0-9]*$ ]]; then
+    die "$EX_USAGE" "--interval must be a positive integer, got '$OPT_INTERVAL'"
+fi
+case $COMMAND in
+    check|run|status|reset|validate) ;;
+    *) die "$EX_USAGE" "unknown command '$COMMAND' (try --help)" ;;
+esac
+if [[ $COMMAND != run && -n $OPT_INTERVAL ]]; then
+    die "$EX_USAGE" "--interval only applies to 'run'"
+fi
+if [[ $COMMAND != reset && ${#ARGS[@]} -gt 0 ]]; then
+    die "$EX_USAGE" "unexpected argument(s) for '$COMMAND': ${ARGS[*]}"
+fi
+
+load_config
+log_init
+
+case $COMMAND in
+    check)    cmd_check ;;
+    run)      cmd_run ;;
+    status)   cmd_status ;;
+    reset)    cmd_reset "${ARGS[@]}" ;;
+    validate) cmd_validate ;;
+esac

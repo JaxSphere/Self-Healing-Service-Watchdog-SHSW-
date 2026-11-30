@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Fake systemctl for the SHSW test suite. Never touches the real systemd.
+#
+# Unit state lives in $FAKE_SYSTEMD/<unit>:
+#   <unit>            exists => unit is "loaded"; contents = ActiveState
+#   <unit>.on_restart state the unit enters after `restart` (default: active)
+#   <unit>.restarts   one line appended per `restart` call (count them)
+set -euo pipefail
+: "${FAKE_SYSTEMD:?FAKE_SYSTEMD must be set}"
+
+args=()
+for a in "$@"; do
+    case $a in --user|--no-pager|-q|--quiet|--) ;; *) args+=("$a") ;; esac
+done
+cmd=${args[0]:-}
+unit=${args[-1]:-}
+f=$FAKE_SYSTEMD/$unit
+
+case $cmd in
+    show-environment) echo "HOME=$HOME" ;;
+    is-active)
+        state=$(cat "$f" 2>/dev/null || echo inactive)
+        echo "$state"
+        [[ $state == active ]] ;;
+    show)
+        # Distinguish `show -p LoadState --value` from the Result query.
+        if [[ " ${args[*]} " == *" LoadState "* ]]; then
+            if [[ -f $f ]]; then echo loaded; else echo not-found; fi
+        else
+            printf 'Result=exit-code\nExecMainCode=1\nExecMainStatus=1\n'
+        fi ;;
+    restart)
+        echo "restart" >>"$f.restarts"
+        cat "$f.on_restart" 2>/dev/null >"$f" || echo active >"$f" ;;
+    reset-failed) ;;
+    *) echo "fake systemctl: unsupported: $*" >&2; exit 1 ;;
+esac
