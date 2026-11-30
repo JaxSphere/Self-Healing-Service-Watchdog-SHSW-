@@ -330,7 +330,7 @@ systemd's restart is great, but it doesn't run HTTP/TCP health checks (a hung pr
 
 MIT License
 
-Copyright (c) 2026 Your Name
+Copyright (c) 2026 JaxSphere
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -352,4 +352,4 @@ SOFTWARE.
 
 ## Author
 
-**Your Name**, CIT 244, <you@example.com>
+**JaxSphere**, CIT 244, <https://github.com/JaxSphere>
