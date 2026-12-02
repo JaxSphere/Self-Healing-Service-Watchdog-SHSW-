@@ -5,7 +5,7 @@ A small Bash tool for Linux that watches your **systemd `--user` services**, not
 ```
 $ shsw status
 SERVICE        UNIT                   ACTIVE    HEALTH  RESTARTS  STATE    LAST EVENT / REASON
-demo-web       demo-web.service       active    ok      2/3       OK       2026-11-30 23:33:55
+beacon-web     beacon-web.service     active    ok      2/3       OK       2026-11-30 23:33:55
 demo-broken    demo-broken.service    failed    FAIL    3/3       FAILED   2026-11-30 23:34:06  unit is failed (result=exit-code, ...)
 ```
 
@@ -115,7 +115,7 @@ max_backoff = 600      # cap for the exponential backoff
 journal_lines = 20     # journal lines saved per failure
 
 [web]
-unit = demo-web.service                  # required (".service" is implied)
+unit = beacon-web.service                  # required (".service" is implied)
 tcp_port = 8080                          # optional: must be LISTENing
 http_url = http://127.0.0.1:8080/health  # optional: must answer 2xx/3xx
 http_timeout = 3                         # optional, default 5
@@ -180,7 +180,7 @@ This prints the unit, live active state, live health, `restarts/max`, the state 
 ### `reset <service|all>`
 
 ```bash
-shsw reset demo-web
+shsw reset beacon-web
 shsw reset all
 ```
 This sets the restart counter to 0 and clears `FAILED`/`BACKOFF`. Use it after you have fixed a service SHSW gave up on.
@@ -257,7 +257,8 @@ demo/demo.sh broken     # only scenario 2
 demo/demo.sh cleanup    # remove demo units and their state
 ```
 
-- **Install:** the script copies `demo_web.py` (a tiny Python HTTP server on `127.0.0.1:8080` with `/health`) and two units into `~/.config/systemd/user/`. Both units use `Restart=no`, so systemd does not heal them and SHSW has to.
+- **Install:** the script copies `beacon_web.py` and two units into `~/.config/systemd/user/`. Both units use `Restart=no`, so systemd does not heal them and SHSW has to.
+- **Beacon** is the web app being watched: a small Python server (standard library only) on `127.0.0.1:8080`. Open **http://127.0.0.1:8080** in a browser during the demo. Its live status panel checks the server every 2 seconds, turns red ("Service unreachable") when you kill it, and turns green again with "Recovered: PID A → B" when SHSW restarts it. `curl` gets a one-line plain-text reply instead, `/health` returns `ok` for SHSW's health check, and `/api/status` returns JSON.
 - **Scenario 1 (crash):** `kill -9` the web server, `shsw check` restarts it and the new PID answers. It then crashes it again while `shsw run` is looping, and SHSW heals it automatically.
 - **Scenario 2 (broken):** `demo-broken.service` always exits 1 ("cannot open /nonexistent/app.conf"). SHSW tries 3 times with 1 s and 2 s backoff, then marks it FAILED and raises an ALERT with a desktop popup. The log shows the journal lines explaining why it died. The scenario also shows that a second copy is refused by the lock (exit 75).
 
@@ -286,7 +287,7 @@ shsw.conf             example/default configuration
 shsw.1                man page
 systemd/              shsw.service + shsw.timer
 cron/shsw.cron        cron alternative
-demo/                 demo-web (python), demo-broken, configs, demo.sh
+demo/                 beacon-web (python), demo-broken, configs, demo.sh
 tests/                run_tests.sh + stubs/
 install.sh uninstall.sh
 ```

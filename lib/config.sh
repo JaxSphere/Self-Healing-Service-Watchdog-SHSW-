@@ -9,7 +9,7 @@
 #   interval = 30
 #
 #   [web]                    # every other section is one watched service
-#   unit = demo-web.service  # required
+#   unit = beacon-web.service  # required
 #   tcp_port = 8080          # optional health check: something listens here
 #   http_url = http://127.0.0.1:8080/health   # optional HTTP health check
 #   http_timeout = 5         # seconds for the HTTP check (default 5)

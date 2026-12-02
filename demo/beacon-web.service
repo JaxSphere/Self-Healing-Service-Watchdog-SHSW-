@@ -1,11 +1,11 @@
-# demo-web.service - SHSW demo: a Python HTTP server on 127.0.0.1:8080.
+# beacon-web.service - Beacon, the SHSW demo web app (Python) on 127.0.0.1:8080.
 # Installed by `demo/demo.sh install` (@PYTHON3@ and @DEMO_DIR@ are filled in).
 [Unit]
-Description=SHSW demo web server (python, port 8080)
+Description=Beacon web app (python, port 8080)
 
 [Service]
 Type=simple
-ExecStart=@PYTHON3@ @DEMO_DIR@/demo_web.py
+ExecStart=@PYTHON3@ @DEMO_DIR@/beacon_web.py
 Environment=PYTHONUNBUFFERED=1
 # Deliberately NO systemd auto-restart: SHSW is the one doing the healing.
 Restart=no

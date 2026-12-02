@@ -3,8 +3,8 @@
 # demo/demo.sh - end-to-end demonstration of SHSW (no root needed)
 #
 #   demo/demo.sh            install demo units, then run both scenarios
-#   demo/demo.sh install    only install + start demo-web.service
-#   demo/demo.sh crash      scenario 1: kill -9 demo-web, watch SHSW heal it
+#   demo/demo.sh install    only install + start beacon-web.service
+#   demo/demo.sh crash      scenario 1: kill -9 beacon-web, watch SHSW heal it
 #   demo/demo.sh broken     scenario 2: a service that never starts -> FAILED
 #   demo/demo.sh cleanup    stop and remove the demo units and their state
 #
@@ -45,38 +45,39 @@ do_install() {
     banner "INSTALL DEMO UNITS"
     local py
     py=$(command -v python3) || { echo "python3 is required for the demo" >&2; exit 69; }
-    if ss -Hltn 'sport = :8080' | grep -q . && ! systemctl --user is-active -q demo-web.service; then
+    if ss -Hltn 'sport = :8080' | grep -q . && ! systemctl --user is-active -q beacon-web.service; then
         echo "port 8080 is already in use by something else; stop it first" >&2
         exit 75
     fi
     mkdir -p -- "$UNIT_DIR" "$SHARE_DIR"
-    install -m 0755 "$DEMO_DIR/demo_web.py" "$SHARE_DIR/demo_web.py"
+    install -m 0755 "$DEMO_DIR/beacon_web.py" "$SHARE_DIR/beacon_web.py"
     sed -e "s|@PYTHON3@|$py|" -e "s|@DEMO_DIR@|$SHARE_DIR|" \
-        "$DEMO_DIR/demo-web.service" >"$UNIT_DIR/demo-web.service"
+        "$DEMO_DIR/beacon-web.service" >"$UNIT_DIR/beacon-web.service"
     install -m 0644 "$DEMO_DIR/demo-broken.service" "$UNIT_DIR/demo-broken.service"
-    echo "installed: $UNIT_DIR/demo-web.service, $UNIT_DIR/demo-broken.service"
+    echo "installed: $UNIT_DIR/beacon-web.service, $UNIT_DIR/demo-broken.service"
     systemctl --user daemon-reload
-    systemctl --user restart demo-web.service
+    systemctl --user restart beacon-web.service
     sleep 1
-    run systemctl --user --no-pager status demo-web.service --lines=3
-    step "demo-web answers on $URL"
+    run systemctl --user --no-pager status beacon-web.service --lines=3
+    step "beacon-web answers on $URL"
     web
+    printf '%sTip: open %s in a browser - its live status panel turns red when the\n     service dies and green again (with the new PID) when SHSW restarts it.%s\n' "$B" "$URL" "$N"
 }
 
 # --- scenario 1: crash and recover -----------------------------------------
 do_crash() {
     local cfg=$DEMO_DIR/demo.conf pid
-    banner "SCENARIO 1: kill -9 demo-web, SHSW heals it"
+    banner "SCENARIO 1: kill -9 beacon-web, SHSW heals it"
     step "Start from a clean slate"
-    run "$SHSW" --config "$cfg" reset demo-web
+    run "$SHSW" --config "$cfg" reset beacon-web
     run "$SHSW" --config "$cfg" check
     run "$SHSW" --config "$cfg" status
 
-    pid=$(systemctl --user show -p MainPID --value demo-web.service)
+    pid=$(systemctl --user show -p MainPID --value beacon-web.service)
     step "Simulate a crash: kill -9 $pid"
     kill -9 "$pid"
     sleep 1
-    run systemctl --user is-active demo-web.service
+    run systemctl --user is-active beacon-web.service
     step "The web server is gone:"
     web
 
@@ -90,7 +91,7 @@ do_crash() {
     "$SHSW" --config "$cfg" run --interval 2 &
     RUN_PID=$!
     sleep 3
-    pid=$(systemctl --user show -p MainPID --value demo-web.service)
+    pid=$(systemctl --user show -p MainPID --value beacon-web.service)
     printf '%s$ kill -9 %s%s\n' "$Y" "$pid" "$N"
     kill -9 "$pid"
     sleep 6
@@ -136,13 +137,19 @@ do_broken() {
 # --- cleanup ----------------------------------------------------------------
 do_cleanup() {
     banner "CLEANUP"
-    systemctl --user disable --now demo-web.service demo-broken.service 2>/dev/null || true
-    systemctl --user stop demo-web.service demo-broken.service 2>/dev/null || true
-    rm -f -- "$UNIT_DIR/demo-web.service" "$UNIT_DIR/demo-broken.service"
-    rm -f -- "$STATE_DIR/services/demo-web.state" "$STATE_DIR/services/demo-broken.state"
+    systemctl --user disable --now beacon-web.service demo-broken.service 2>/dev/null || true
+    systemctl --user stop beacon-web.service demo-broken.service 2>/dev/null || true
+    rm -f -- "$UNIT_DIR/beacon-web.service" "$UNIT_DIR/demo-broken.service"
+    rm -f -- "$STATE_DIR/services/beacon-web.state" "$STATE_DIR/services/demo-broken.state"
     rm -rf -- "$SHARE_DIR"
     systemctl --user daemon-reload
-    systemctl --user reset-failed demo-web.service demo-broken.service 2>/dev/null || true
+    systemctl --user reset-failed beacon-web.service demo-broken.service 2>/dev/null || true
+    # Units from older versions of this demo, where Beacon was called demo-web.
+    if [[ -e $UNIT_DIR/demo-web.service ]]; then
+        systemctl --user disable --now demo-web.service 2>/dev/null || true
+        rm -f -- "$UNIT_DIR/demo-web.service" "$STATE_DIR/services/demo-web.state"
+        systemctl --user daemon-reload
+    fi
     echo "demo units removed (log kept at $LOG)"
 }
 

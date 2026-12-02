@@ -131,7 +131,7 @@ Examples:
   shsw check
   shsw --config ./shsw.conf run --interval 10
   shsw status
-  shsw reset demo-web
+  shsw reset beacon-web
 EOF
 }
 
