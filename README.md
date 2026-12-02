@@ -22,7 +22,7 @@ CIT 244 final project.
 - [Configuration](#configuration)
 - [Usage](#usage)
 - [Scheduling](#scheduling-timer-or-cron)
-- [Demo](#demo)
+- [Demo](#demo) (full guide: [DEMO.md](DEMO.md))
 - [Tests](#tests)
 - [Project layout](#project-layout)
 - [Troubleshooting](#troubleshooting)
@@ -250,6 +250,8 @@ To keep user services and the timer running while you are logged out, run `login
 
 ## Demo
 
+For a step-by-step walkthrough to present live, with what to say at each step and troubleshooting, see **[DEMO.md](DEMO.md)**.
+
 ```bash
 demo/demo.sh            # install demo units + run both scenarios (~45 s)
 demo/demo.sh crash      # only scenario 1
@@ -290,6 +292,7 @@ cron/shsw.cron        cron alternative
 demo/                 beacon-web (python), demo-broken, configs, demo.sh
 tests/                run_tests.sh + stubs/
 install.sh uninstall.sh
+DEMO.md               step-by-step demo / presentation guide
 ```
 
 ## Troubleshooting
